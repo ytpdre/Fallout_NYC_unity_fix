@@ -1,0 +1,101 @@
+name: Build Fallout NYC Vault APK
+
+# 只在 GitHub 上手动触发：右侧 Run workflow 即可出 APK 并发 Release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release 标签名（留空则自动生成 vault-apk-<运行号>；复用同名会更新已有 Release）'
+        required: false
+        default: ''
+      prerelease:
+        description: '发布为预发布（Pre-release）'
+        type: boolean
+        required: false
+        default: false
+
+# 上传 Release 需要写权限
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: 构建金库版 APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出当前 GitHub 仓库（提供 Release 运行上下文）
+        uses: actions/checkout@v7
+
+      - name: 克隆 AtomGit 仓库的 Android 分支（源码来源）
+        env:
+          ATOMGIT_TOKEN: ${{ secrets.ATOMGIT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ATOMGIT_TOKEN:-}" ]; then
+            # 若仓库转为私有，配置 ATOMGIT_TOKEN secret（含 repo 权限）
+            CLONE_URL="https://oauth2:${ATOMGIT_TOKEN}@atomgit.com/aztcd/fallout-nyc-debug.git"
+          else
+            CLONE_URL="https://atomgit.com/aztcd/fallout-nyc-debug.git"
+          fi
+          git clone --depth 1 --branch Android "$CLONE_URL" src
+          echo "Android 分支 HEAD：$(git -C src rev-parse --short HEAD)"
+
+      - name: 安装 Node.js 24（Capacitor 9 要求 24+）
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: src/android-app/package-lock.json
+
+      - name: 安装 JDK 21（AGP 9 要求 JDK 21）
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: 安装 Android SDK 命令行工具
+        uses: android-actions/setup-android@v4
+
+      - name: 安装 Android SDK 平台与构建工具（compileSdk 37）
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platform-tools" || true
+          # 组件名若随 SDK 版本有出入则跳过，交由 AGP 在构建时按 compileSdk=37 自动解析下载
+          sdkmanager "platforms;android-37" || echo "::warning::platforms;android-37 未直接安装，交由 AGP 自动解析"
+          sdkmanager "build-tools;37.0.0" || echo "::warning::build-tools;37.0.0 未直接安装，交由 AGP 自动解析"
+
+      - name: 配置 Gradle 缓存
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: 安装 npm 依赖并同步 Capacitor（把 www/ 拷入原生工程）
+        working-directory: src/android-app
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund
+          npx cap sync android
+
+      - name: 构建 Debug APK
+        working-directory: src/android-app/android
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: 整理 Release 附件
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp src/android-app/android/app/build/outputs/apk/debug/app-debug.apk dist/FalloutNYC-debug.apk
+          ls -lh dist
+
+      - name: 上传到 GitHub Releases
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.tag != '' && inputs.tag || format('vault-apk-{0}', github.run_number) }}
+          name: Fallout NYC 金库版 APK（build ${{ github.run_number }}）
+          prerelease: ${{ inputs.prerelease }}
+          files: "/*.apk
+          generate_release_notes: true
+          fail_on_unmatched_files: true
